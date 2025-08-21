@@ -1,0 +1,335 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Emotion Dashboard</title>
+    <!-- Tailwind CSS CDN -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <!-- Chart.js for data visualization -->
+    <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+    <!-- Firebase SDKs -->
+    <script type="module">
+        import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
+        import { getAuth, signInAnonymously, signInWithCustomToken, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
+        import { getFirestore, doc, setDoc, onSnapshot, collection, query, serverTimestamp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+
+        // Firebase configuration from the environment
+        const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-app-id';
+        const firebaseConfig = typeof __firebase_config !== 'undefined' ? JSON.parse(__firebase_config) : {};
+        const initialAuthToken = typeof __initial_auth_token !== 'undefined' ? __initial_auth_token : null;
+
+        let db, auth, userId;
+        let authReadyPromise;
+
+        // Function to initialize Firebase and authenticate
+        async function initializeFirebaseAndAuth() {
+            if (Object.keys(firebaseConfig).length === 0) {
+                console.error("Firebase config is missing. Cannot initialize Firebase.");
+                return;
+            }
+            const app = initializeApp(firebaseConfig);
+            db = getFirestore(app);
+            auth = getAuth(app);
+
+            authReadyPromise = new Promise((resolve) => {
+                onAuthStateChanged(auth, async (user) => {
+                    if (!user) {
+                        // Attempt to sign in if not already authenticated
+                        try {
+                            if (initialAuthToken) {
+                                await signInWithCustomToken(auth, initialAuthToken);
+                                console.log("Signed in with custom token.");
+                            } else {
+                                await signInAnonymously(auth);
+                                console.log("Signed in anonymously.");
+                            }
+                            userId = auth.currentUser?.uid || crypto.randomUUID();
+                        } catch (error) {
+                            console.error("Firebase authentication failed:", error);
+                            userId = crypto.randomUUID(); // Fallback to random ID
+                        }
+                    } else {
+                        userId = user.uid;
+                        console.log("Already authenticated as:", userId);
+                    }
+                    console.log("User ID:", userId);
+                    document.getElementById('user-id-display').innerText = `Your User ID: ${userId}`;
+                    resolve(); // Resolve the promise once auth state is confirmed
+                });
+            });
+            await authReadyPromise;
+        }
+
+        initializeFirebaseAndAuth();
+
+        // --- Emotion Detection and Firestore Push ---
+        const emotionDisplay = document.getElementById('emotion-display');
+        let emotionChart; // Chart.js instance for current user's emotion
+
+        // Function to fetch emotion from Flask backend and push to Firestore
+        async function fetchAndPushEmotion() {
+            try {
+                // Exponential backoff for API calls
+                let retries = 0;
+                const maxRetries = 5;
+                let delay = 1000; // Start with 1 second delay
+
+                while (retries < maxRetries) {
+                    try {
+                        const response = await fetch('http://127.0.0.1:5000/emotion_data'); // Assumes Flask is running on localhost:5000
+                        if (!response.ok) {
+                            throw new Error(`HTTP error! status: ${response.status}`);
+                        }
+                        const data = await response.json();
+                        const detectedEmotion = data.emotion;
+                        emotionDisplay.innerText = detectedEmotion;
+
+                        // Update current user's emotion chart
+                        updateCurrentUserChart(detectedEmotion);
+
+                        // Push to Firestore after authentication is ready
+                        await authReadyPromise; // Ensure Firebase auth is ready
+                        if (db && userId) {
+                            const emotionsCollectionRef = collection(db, `artifacts/${appId}/public/data/emotions`);
+                            // Use userId for the document ID to update existing entry or create new
+                            await setDoc(doc(emotionsCollectionRef, userId), {
+                                userId: userId,
+                                emotion: detectedEmotion,
+                                timestamp: serverTimestamp() // Use server timestamp for accuracy
+                            });
+                            // console.log("Emotion pushed to Firestore:", detectedEmotion);
+                        } else {
+                            console.warn("Firestore not ready or userId not available. Skipping push.");
+                        }
+                        return; // Success, exit loop
+                    } catch (error) {
+                        if (retries < maxRetries - 1) {
+                            console.warn(`Error fetching emotion (retry ${retries + 1}):`, error);
+                            await new Promise(res => setTimeout(res, delay));
+                            delay *= 2; // Double the delay
+                            retries++;
+                        } else {
+                            throw error; // Re-throw if max retries reached
+                        }
+                    }
+                }
+            } catch (error) {
+                console.error('Failed to fetch or push emotion after multiple retries:', error);
+                emotionDisplay.innerText = 'Error fetching emotion';
+            }
+        }
+
+        // --- Current User's Emotion Chart ---
+        function initializeCurrentUserChart() {
+            const ctx = document.getElementById('currentUserEmotionChart').getContext('2d');
+            emotionChart = new Chart(ctx, {
+                type: 'bar', // Using bar for simplicity, could be pie or doughnut
+                data: {
+                    labels: ['Angry', 'Disgusted', 'Fearful', 'Happy', 'Neutral', 'Sad', 'Surprised'],
+                    datasets: [{
+                        label: 'Your Current Emotion',
+                        data: [0, 0, 0, 0, 1, 0, 0], // Initialize with Neutral
+                        backgroundColor: [
+                            'rgba(255, 99, 132, 0.6)', 'rgba(75, 192, 192, 0.6)', 'rgba(255, 206, 86, 0.6)',
+                            'rgba(153, 102, 255, 0.6)', 'rgba(54, 162, 235, 0.6)', 'rgba(201, 203, 207, 0.6)',
+                            'rgba(255, 159, 64, 0.6)'
+                        ],
+                        borderColor: [
+                            'rgba(255, 99, 132, 1)', 'rgba(75, 192, 192, 1)', 'rgba(255, 206, 86, 1)',
+                            'rgba(153, 102, 255, 1)', 'rgba(54, 162, 235, 1)', 'rgba(201, 203, 207, 1)',
+                            'rgba(255, 159, 64, 1)'
+                        ],
+                        borderWidth: 1
+                    }]
+                },
+                options: {
+                    responsive: true,
+                    maintainAspectRatio: false,
+                    scales: {
+                        y: {
+                            beginAtZero: true,
+                            display: false // Hide y-axis
+                        }
+                    },
+                    plugins: {
+                        legend: {
+                            display: false
+                        },
+                        title: {
+                            display: true,
+                            text: 'Your Current Emotion',
+                            color: '#333'
+                        }
+                    }
+                }
+            });
+        }
+
+        function updateCurrentUserChart(emotion) {
+            if (emotionChart) {
+                const emotionIndex = emotionChart.data.labels.indexOf(emotion);
+                if (emotionIndex !== -1) {
+                    const newData = new Array(emotionChart.data.labels.length).fill(0);
+                    newData[emotionIndex] = 1; // Set 1 for the detected emotion
+                    emotionChart.data.datasets[0].data = newData;
+                    emotionChart.update();
+                }
+            }
+        }
+
+
+        // --- Aggregated Emotions Dashboard Chart (Conceptual for multiple users) ---
+        let aggregatedChart;
+
+        function initializeAggregatedChart() {
+            const ctx = document.getElementById('aggregatedEmotionChart').getContext('2d');
+            aggregatedChart = new Chart(ctx, {
+                type: 'bar',
+                data: {
+                    labels: ['Angry', 'Disgusted', 'Fearful', 'Happy', 'Neutral', 'Sad', 'Surprised'],
+                    datasets: [{
+                        label: 'Total Students',
+                        data: [0, 0, 0, 0, 0, 0, 0],
+                        backgroundColor: [
+                            'rgba(255, 99, 132, 0.8)', 'rgba(75, 192, 192, 0.8)', 'rgba(255, 206, 86, 0.8)',
+                            'rgba(153, 102, 255, 0.8)', 'rgba(54, 162, 235, 0.8)', 'rgba(201, 203, 207, 0.8)',
+                            'rgba(255, 159, 64, 0.8)'
+                        ],
+                        borderColor: [
+                            'rgba(255, 99, 132, 1)', 'rgba(75, 192, 192, 1)', 'rgba(255, 206, 86, 1)',
+                            'rgba(153, 102, 255, 1)', 'rgba(54, 162, 235, 1)', 'rgba(201, 203, 207, 1)',
+                            'rgba(255, 159, 64, 1)'
+                        ],
+                        borderWidth: 1
+                    }]
+                },
+                options: {
+                    responsive: true,
+                    maintainAspectRatio: false,
+                    scales: {
+                        y: {
+                            beginAtZero: true,
+                            ticks: {
+                                precision: 0 // Ensure integer ticks for count
+                            }
+                        }
+                    },
+                    plugins: {
+                        title: {
+                            display: true,
+                            text: 'Aggregated Student Emotions',
+                            font: {
+                                size: 18
+                            },
+                            color: '#333'
+                        }
+                    }
+                }
+            });
+        }
+
+        // Listen for aggregated emotion data from Firestore
+        async function listenForAggregatedEmotions() {
+            await authReadyPromise; // Ensure Firebase auth is ready
+            if (db && userId) {
+                const emotionsCollectionRef = collection(db, `artifacts/${appId}/public/data/emotions`);
+                onSnapshot(emotionsCollectionRef, (snapshot) => {
+                    const emotionCounts = {
+                        'Angry': 0, 'Disgusted': 0, 'Fearful': 0, 'Happy': 0,
+                        'Neutral': 0, 'Sad': 0, 'Surprised': 0
+                    };
+                    snapshot.forEach((doc) => {
+                        const data = doc.data();
+                        if (emotionCounts.hasOwnProperty(data.emotion)) {
+                            emotionCounts[data.emotion]++;
+                        }
+                    });
+
+                    // Update aggregated chart
+                    if (aggregatedChart) {
+                        aggregatedChart.data.datasets[0].data = Object.values(emotionCounts);
+                        aggregatedChart.update();
+                    }
+                }, (error) => {
+                    console.error("Error listening to aggregated emotions:", error);
+                });
+            }
+        }
+
+
+        // --- Main execution when DOM is ready ---
+        document.addEventListener('DOMContentLoaded', () => {
+            initializeCurrentUserChart();
+            initializeAggregatedChart();
+
+            // Start fetching and pushing emotion data
+            setInterval(fetchAndPushEmotion, 1000); // Fetch every 1 second
+
+            // Start listening for aggregated data after initial auth
+            authReadyPromise.then(() => {
+                listenForAggregatedEmotions();
+            });
+        });
+
+    </script>
+    <style>
+        body {
+            font-family: "Inter", sans-serif;
+            background-color: #f0f2f5;
+            color: #333;
+        }
+        .container {
+            max-width: 1200px;
+        }
+        .card {
+            background-color: white;
+            border-radius: 12px;
+            box-shadow: 0 4px 6px rgba(0, 0, 0, 0.1);
+        }
+        canvas {
+            max-height: 400px; /* Limit chart height */
+        }
+    </style>
+</head>
+<body class="p-4 sm:p-6 md:p-8">
+    <div class="container mx-auto p-4 md:p-8 bg-white rounded-xl shadow-lg">
+        <h1 class="text-3xl sm:text-4xl font-bold text-center mb-6 text-indigo-700">
+            Live Emotion Dashboard for E-Learning 📊
+        </h1>
+        <p id="user-id-display" class="text-center text-sm mb-6 text-gray-600">Your User ID: Loading...</p>
+
+        <div class="grid grid-cols-1 lg:grid-cols-2 gap-8">
+            <!-- Live Video Feed and Current Emotion -->
+            <div class="card p-6">
+                <h2 class="text-2xl font-semibold mb-4 text-gray-800">Your Live Feed & Emotion</h2>
+                <div class="relative w-full overflow-hidden rounded-lg mb-4">
+                    <!-- The Flask backend will stream here. Ensure Flask server is running at http://127.0.0.1:5000 -->
+                    <img id="video-stream" src="http://127.0.0.1:5000/video_feed" class="w-full h-auto rounded-lg shadow-md" alt="Live Video Feed">
+                </div>
+                <div class="flex flex-col sm:flex-row items-center justify-between mt-4">
+                    <p class="text-lg font-medium text-gray-700">Detected Emotion: <span id="emotion-display" class="font-bold text-xl text-indigo-600">Loading...</span></p>
+                    <div class="w-full sm:w-1/2 md:w-2/3 lg:w-3/4 h-32 relative">
+                        <canvas id="currentUserEmotionChart"></canvas>
+                    </div>
+                </div>
+            </div>
+
+            <!-- Aggregated Emotions Dashboard -->
+            <div class="card p-6">
+                <h2 class="text-2xl font-semibold mb-4 text-gray-800">Aggregated Student Emotions</h2>
+                <p class="text-gray-600 mb-4">
+                    This chart shows the distribution of emotions across all participants who are currently sharing their emotion data.
+                    For this to work, multiple users would need to run a similar setup (or client-side detection) and push data to Firestore.
+                </p>
+                <div class="w-full h-80 relative">
+                    <canvas id="aggregatedEmotionChart"></canvas>
+                </div>
+            </div>
+        </div>
+
+        <p class="text-center text-sm text-gray-500 mt-8">
+        </p>
+    </div>
+</body>
+</html>
